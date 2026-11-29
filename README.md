@@ -4,6 +4,10 @@ Shows the TOTP and HOTP codes stored on a YubiKey (the accounts Yubico
 Authenticator shows) on the M5Stack Cardputer Zero's screen. Plug the key in,
 open the app, read the code.
 
+![Demo on a Cardputer Zero](demo/yubikey-otp-demo.gif)
+
+Recorded on a Cardputer Zero with a YubiKey 5 NFC; account names and codes are blurred.
+
 ![Account list](screenshots/list.png) ![Full-screen code](screenshots/code.png)
 
 Screenshots use sample accounts.
