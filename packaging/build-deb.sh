@@ -2,7 +2,7 @@
 # Builds dist/yubikey-otp_<version>_arm64.deb. Run on Debian with dpkg-deb.
 set -eu
 cd "$(dirname "$0")/.."
-VERSION=${VERSION:-0.1.0}
+VERSION=${VERSION:-0.1.3}
 PKG=yubikey-otp
 root=$(mktemp -d)
 chmod 0755 "$root"
@@ -10,7 +10,7 @@ trap 'rm -rf "$root"' EXIT
 install -D -m 0755 yubiotp.py "$root/usr/lib/$PKG/yubiotp.py"
 install -D -m 0644 yubiotp.png "$root/usr/share/APPLaunch/share/images/$PKG.png"
 install -D -m 0644 yubiotp.desktop "$root/usr/share/APPLaunch/applications/$PKG.desktop"
-install -D -m 0644 packaging/pcscd.rules "$root/usr/share/polkit-1/rules.d/50-$PKG-pcscd.rules"
+install -D -m 0644 packaging/yubikey-otp.udev "$root/usr/lib/udev/rules.d/70-$PKG.rules"
 install -D -m 0644 LICENSE "$root/usr/share/doc/$PKG/copyright"
 install -d "$root/DEBIAN"
 install -m 0755 packaging/postinst "$root/DEBIAN/postinst"
@@ -19,7 +19,7 @@ Package: $PKG
 Version: $VERSION
 Architecture: arm64
 Maintainer: Max Renke <maxrenke@users.noreply.github.com>
-Depends: python3, python3-ykman, pcscd, python3-pygame, python3-evdev, fonts-dejavu-core
+Depends: python3, python3-ykman, python3-usb, python3-pygame, fonts-dejavu-core
 Section: utils
 Priority: optional
 Homepage: https://github.com/maxrenke/cardputerzero-yubikey-otp

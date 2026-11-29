@@ -1,6 +1,7 @@
 #!/bin/sh
 set -e
-if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
-    # pcscd starts on demand when the app opens and exits when idle.
-    systemctl enable --now pcscd.socket || true
+if [ "$1" = configure ]; then
+    # Let the plugdev group open YubiKeys now, without replugging.
+    udevadm control --reload-rules || true
+    udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=1050 || true
 fi

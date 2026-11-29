@@ -11,28 +11,33 @@ Screenshots use sample accounts.
 ## Requirements
 
 - Cardputer Zero running Gh0st OS or the stock Debian image (arm64)
-- A YubiKey with OATH accounts (YubiKey 5 series tested: 5 NFC, firmware 5.1.2)
+- A YubiKey with OATH accounts (tested: YubiKey 5 NFC, firmware 5.1.2)
 - The USB switch set to **Host**, key in the port under the switch (use an
   OTG adapter for a USB-A key)
+- Your user in the `plugdev` group (the default on the CardputerZero images)
 
 ## Install
 
-On the device:
+From the CardputerZero AppStore (share code **YOTP**), or download the `.deb`
+from [Releases](https://github.com/maxrenke/cardputerzero-yubikey-otp/releases)
+and on the device run:
 
-    git clone https://github.com/maxrenke/cardputerzero-yubikey-otp
-    cd cardputerzero-yubikey-otp
-    sudo sh install.sh
+    sudo apt install ./yubikey-otp_<version>_arm64.deb
 
-The installer:
+To build the package yourself on a Debian machine: `sh packaging/build-deb.sh`
+(writes `dist/`).
 
-- installs `python3-ykman`, `pcscd`, `python3-pygame`, `python3-evdev` and
-  `fonts-dejavu-core`
-- enables `pcscd.socket` (the daemon starts on demand and exits when idle)
-- adds a polkit rule so members of the `users` group can reach the smart card
-  daemon from apps and SSH, which are not polkit "active" sessions
-- copies the app to `/usr/local/lib/yubiotp` and adds a launcher entry
+## How it works
 
-Your account must be in the `users` group: `sudo usermod -aG users $USER`.
+The app talks to the key's smart card (CCID) interface over USB directly with
+pyusb, and uses yubikit (`python3-ykman`) for the OATH protocol. It needs no
+pcscd and no polkit rule. The package adds one udev rule,
+`/usr/lib/udev/rules.d/70-yubikey-otp.rules`, that lets the `plugdev` group
+open Yubico USB devices.
+
+If pcscd is running (for example after `ykman` in a terminal), it holds the
+interface; the app shows "Key busy" and connects once pcscd exits, about a
+minute after its last client.
 
 ## Use
 
@@ -44,15 +49,9 @@ Your account must be in the `users` group: `sudo usermod -aG users $USER`.
 | Esc | Back, or quit |
 
 A bar under the header counts down to the next code. If the key has an OATH
-password, the app asks for it. From a terminal, `ykman oath accounts code`
-does the same.
+password, the app asks for it; it is not saved.
 
 Errors and key presses are logged to `/tmp/yubiotp.log`.
-
-## Uninstall
-
-    sudo rm -r /usr/local/lib/yubiotp /usr/share/APPLaunch/applications/yubiotp.desktop \
-      /usr/share/APPLaunch/share/images/yubiotp.png /etc/polkit-1/rules.d/50-pcscd-users.rules
 
 ## License
 

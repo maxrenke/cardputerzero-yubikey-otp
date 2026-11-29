@@ -1,9 +1,0 @@
-// Lets local users of the device talk to the smart card daemon from apps and
-// SSH, which polkit does not count as "active" sessions.
-polkit.addRule(function(action, subject) {
-    if ((action.id == "org.debian.pcsc-lite.access_pcsc" ||
-         action.id == "org.debian.pcsc-lite.access_card") &&
-        (subject.isInGroup("users") || subject.isInGroup("sudo"))) {
-        return polkit.Result.YES;
-    }
-});

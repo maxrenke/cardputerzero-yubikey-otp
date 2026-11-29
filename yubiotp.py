@@ -1,32 +1,49 @@
 #!/usr/bin/python3
-"""YubiKey OATH codes on the Cardputer Zero screen.
+"""YubiKey OTP: the OATH codes stored on a YubiKey, on the Cardputer Zero screen.
 
-Reads the TOTP/HOTP accounts stored on a YubiKey (the ones Yubico
-Authenticator shows) over CCID through pcscd, with python3-ykman.
+Talks to the key's CCID interface over USB directly (pyusb), so it needs no
+pcscd and no polkit grant. If pcscd holds the interface, it waits for it.
+The OATH protocol itself comes from yubikit (python3-ykman).
 """
 
 import os
 import select
+import struct
 import sys
 import time
 
+# pygame's package init pulls numpy and pkg_resources (about 1 s on the CM0)
+# for features this app doesn't use; both imports are optional in pygame.
+sys.modules.setdefault("numpy", None)
+sys.modules.setdefault("pkg_resources", None)
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
-import evdev  # noqa: E402
 import pygame  # noqa: E402
-
-from ykman.device import list_all_devices  # noqa: E402
-from yubikit.core.smartcard import SmartCardConnection  # noqa: E402
-from yubikit.oath import OathSession, OATH_TYPE  # noqa: E402
 
 W, H = 320, 170
 KEYBOARD = "/dev/input/by-path/platform-3f804000.i2c-event"
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
 BG, FG, DIM, ACC, WARN = (0, 0, 0), (220, 220, 220), (110, 110, 110), (0, 230, 120), (255, 170, 0)
-NAV = {"KEY_UP": "up", "KEY_F": "up", "KEY_DOWN": "down", "KEY_X": "down",
-       "KEY_ENTER": "enter", "KEY_SPACE": "enter", "KEY_ESC": "esc", "KEY_GRAVE": "esc",
-       "KEY_BACKSPACE": "back", "KEY_R": "r"}
 ROWS = 4
+YUBICO = 0x1050
+
+# Linux key codes (input-event-codes.h).
+NAV = {1: "esc", 14: "back", 28: "enter", 57: "enter", 41: "esc",
+       33: "up", 103: "up", 45: "down", 108: "down", 19: "r"}
+SHIFT = (42, 54)
+TEXT = {}
+for row, first in (("1234567890", 2), ("qwertyuiop", 16), ("asdfghjkl", 30), ("zxcvbnm", 44)):
+    for i, ch in enumerate(row):
+        TEXT[first + i] = ch
+EVENT = struct.Struct("llHHi")  # struct input_event on 64-bit Linux
+
+
+def log(line):
+    try:
+        with open("/tmp/yubiotp.log", "a") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+    except OSError:
+        pass
 
 
 class Screen:
@@ -34,9 +51,16 @@ class Screen:
         dev = next(p for p in ("/dev/fb_lcd", "/dev/fb0") if os.path.exists(p))
         self.fd = os.open(dev, os.O_WRONLY)
         self.s = pygame.Surface((W, H), depth=16)
+        pygame.font.init()
         self.small = pygame.font.Font(FONT, 12)
         self.mid = pygame.font.Font(FONT, 15)
-        self.huge = pygame.font.Font(BOLD, 48)
+        self._huge = None
+
+    @property
+    def huge(self):
+        if self._huge is None:
+            self._huge = pygame.font.Font(BOLD, 48)
+        return self._huge
 
     def text(self, font, txt, x, y, color=FG):
         self.s.blit(font.render(txt, True, color), (x, y))
@@ -47,70 +71,150 @@ class Screen:
 
 class Keys:
     def __init__(self):
-        self.dev = evdev.InputDevice(KEYBOARD)
+        self.fd = os.open(KEYBOARD, os.O_RDONLY | os.O_NONBLOCK)
         self.shift = False
 
     def read(self, timeout, text=False):
         out = []
-        if not select.select([self.dev.fd], [], [], timeout)[0]:
+        if not select.select([self.fd], [], [], timeout)[0]:
             return out
-        for e in self.dev.read():
-            if e.type != evdev.ecodes.EV_KEY:
+        try:
+            data = os.read(self.fd, EVENT.size * 64)
+        except BlockingIOError:
+            return out
+        for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
+            _, _, kind, code, value = EVENT.unpack_from(data, i)
+            if kind != 1:
                 continue
-            name = evdev.ecodes.KEY.get(e.code)
-            if isinstance(name, (list, tuple)):
-                name = name[0]
-            if name in ("KEY_LEFTSHIFT", "KEY_RIGHTSHIFT"):
-                self.shift = e.value != 0
-            if e.value != 1 or not name:
+            if code in SHIFT:
+                self.shift = value != 0
+            if value != 1:
                 continue
-            if text:
-                k = name[4:]
-                if name in ("KEY_ENTER", "KEY_ESC", "KEY_BACKSPACE"):
-                    out.append(NAV[name])
-                elif len(k) == 1 and (k.isalpha() or k.isdigit()):
-                    out.append(k if self.shift or k.isdigit() else k.lower())
-                elif name == "KEY_SPACE":
-                    out.append(" ")
-            elif name in NAV:
-                out.append(NAV[name])
+            if text and code in TEXT:
+                ch = TEXT[code]
+                out.append(ch.upper() if self.shift else ch)
+            elif text and code == 57:
+                out.append(" ")
+            elif code in NAV:
+                out.append(NAV[code])
         return out
+
+
+def splash(scr, line, sub=""):
+    scr.s.fill(BG)
+    scr.text(scr.mid, line, 10, 50, ACC)
+    if sub:
+        scr.text(scr.small, sub, 10, 80, DIM)
+    scr.text(scr.small, "Esc: quit", 10, 152, DIM)
+    scr.show()
+
+
+def make_usb_connection():
+    """A SmartCardConnection over the key's CCID interface, using pyusb."""
+    import usb.core
+    import usb.util
+    from yubikit.core import TRANSPORT
+    from yubikit.core.smartcard import SmartCardConnection
+
+    class UsbCcid(SmartCardConnection):
+        def __init__(self, dev):
+            self.dev = dev
+            intf = next(i for i in dev.get_active_configuration() if i.bInterfaceClass == 0x0B)
+            self.num = intf.bInterfaceNumber
+            if dev.is_kernel_driver_active(self.num):
+                dev.detach_kernel_driver(self.num)
+            usb.util.claim_interface(dev, self.num)
+
+            def bulk(direction):
+                return next(e for e in intf
+                            if usb.util.endpoint_direction(e.bEndpointAddress) == direction
+                            and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK)
+            self.out, self.inp = bulk(usb.util.ENDPOINT_OUT), bulk(usb.util.ENDPOINT_IN)
+            self.seq = 0
+            self._xfer(0x62, b"")  # PC_to_RDR_IccPowerOn
+
+        @property
+        def transport(self):
+            return TRANSPORT.USB
+
+        def _xfer(self, kind, data, timeout=30000):
+            self.out.write(struct.pack("<BIBB3x", kind, len(data), 0, self.seq) + data, timeout=5000)
+            self.seq = (self.seq + 1) & 0xFF
+            while True:
+                r = bytes(self.inp.read(65546, timeout=timeout))
+                n = struct.unpack_from("<I", r, 1)[0]
+                while len(r) < 10 + n:
+                    r += bytes(self.inp.read(65546, timeout=timeout))
+                status = r[7]
+                if status & 0xC0 == 0x80:
+                    continue  # time extension: the key is waiting for a touch
+                if status & 0x40:
+                    raise IOError(f"CCID error {r[8]:#x}")
+                return r[10:10 + n]
+
+        def send_and_receive(self, apdu):
+            resp = self._xfer(0x6F, apdu)  # PC_to_RDR_XfrBlock
+            return resp[:-2], resp[-2] << 8 | resp[-1]
+
+        def close(self):
+            try:
+                self._xfer(0x63, b"", timeout=2000)  # PC_to_RDR_IccPowerOff
+            except Exception:
+                pass
+            usb.util.release_interface(self.dev, self.num)
+            usb.util.dispose_resources(self.dev)
+
+    dev = usb.core.find(idVendor=YUBICO)
+    if dev is None:
+        return None, None
+    try:
+        name = dev.product or "YubiKey"
+    except Exception:
+        name = "YubiKey"
+    try:
+        return UsbCcid(dev), name
+    except usb.core.USBError as e:
+        # Busy: pcscd (or another app) holds the smart card interface. pcscd
+        # exits by itself about a minute after its last client; don't poke it.
+        if e.errno == 16:
+            raise KeyBusy() from e
+        raise
+
+
+class KeyBusy(Exception):
+    pass
 
 
 def label(cred):
     return f"{cred.issuer}: {cred.name}" if cred.issuer else cred.name
 
 
-def find_key():
-    try:
-        for dev, info in list_all_devices():
-            return dev, info
-    except Exception:
-        pass
-    return None, None
-
-
 def main():
-    pygame.font.init()
-    scr, keys = Screen(), Keys()
+    scr = Screen()
+    splash(scr, "YubiKey OTP", "Loading...")
+    keys = Keys()
     log("start")
+    from yubikit.oath import OathSession, OATH_TYPE
     password = None
     sel = top = 0
     msg = ""
     while True:
-        dev, info = find_key()
-        if not dev:
-            scr.s.fill(BG)
-            scr.text(scr.mid, "Insert YubiKey", 10, 40, ACC)
-            scr.text(scr.small, "USB switch to HOST, key in the left", 10, 75, DIM)
-            scr.text(scr.small, "USB-C (adapter for USB-A keys).", 10, 92, DIM)
-            scr.text(scr.small, "Esc: quit", 10, 145, DIM)
-            scr.show()
-            if "esc" in keys.read(1.5):
+        try:
+            conn, name = make_usb_connection()
+        except KeyBusy:
+            conn, name = None, None
+            msg = "Key busy (pcscd); waiting for it to let go"
+        except Exception as e:
+            log(f"open {e!r}")
+            conn, name = None, None
+            msg = "Can't open the key; replug it"
+        if conn is None:
+            splash(scr, "Insert YubiKey", msg or "USB switch to Host, key in the port under it")
+            if "esc" in keys.read(1.0):
                 return
             continue
         try:
-            with dev.open_connection(SmartCardConnection) as conn:
+            with conn:
                 session = OathSession(conn)
                 if session.locked:
                     if password is None:
@@ -125,7 +229,6 @@ def main():
                 msg = ""
                 codes = dict(session.calculate_all())
                 creds = sorted(codes, key=lambda c: label(c).lower())
-                serial = info.serial if info else None
                 zoom = False
                 toast, toast_until = "", 0.0
                 while True:
@@ -140,7 +243,7 @@ def main():
                     if zoom and creds:
                         draw_zoom(scr, creds, codes, sel, expiry - now)
                     else:
-                        draw_list(scr, creds, codes, sel, top, expiry - now, serial,
+                        draw_list(scr, creds, codes, sel, top, expiry - now, name, OATH_TYPE,
                                   banner=toast if now < toast_until else "")
                     for k in keys.read(0.25):
                         log(f"key {k}")
@@ -159,7 +262,7 @@ def main():
                         elif k == "enter" and creds:
                             c = creds[sel]
                             if codes.get(c) is None:
-                                draw_list(scr, creds, codes, sel, top, expiry - now, serial,
+                                draw_list(scr, creds, codes, sel, top, expiry - now, name, OATH_TYPE,
                                           banner="Touch your YubiKey" if c.touch_required
                                           or c.oath_type == OATH_TYPE.TOTP else "Calculating")
                                 try:
@@ -172,37 +275,9 @@ def main():
             time.sleep(0.5)  # key pulled out or busy; rescan
 
 
-def log(line):
-    try:
-        with open("/tmp/yubiotp.log", "a") as f:
-            f.write(f"{time.strftime('%H:%M:%S')} {line}\n")
-    except OSError:
-        pass
-
-
-def draw_zoom(scr, creds, codes, sel, remaining):
-    c = creds[sel]
+def draw_list(scr, creds, codes, sel, top, remaining, name, OATH_TYPE, banner=""):
     scr.s.fill(BG)
-    scr.text(scr.mid, (c.issuer or c.name)[:30], 8, 8, FG)
-    if c.issuer:
-        scr.text(scr.small, c.name[:42], 8, 30, DIM)
-    code = codes.get(c)
-    txt = code.value if code else "------"
-    if len(txt) == 6:
-        txt = txt[:3] + " " + txt[3:]
-    big = scr.huge.render(txt, True, ACC)
-    scr.s.blit(big, ((W - big.get_width()) // 2, 58))
-    frac = max(0.0, min(1.0, remaining / (c.period or 30)))
-    pygame.draw.rect(scr.s, WARN if remaining < 6 else ACC, (0, 122, int(W * frac), 4))
-    scr.text(scr.small, f"{int(remaining)}s", 8, 132, DIM)
-    scr.text(scr.small, "Esc/Enter: back to list", 8, 152, DIM)
-    scr.show()
-
-
-def draw_list(scr, creds, codes, sel, top, remaining, serial, banner=""):
-    scr.s.fill(BG)
-    head = f"YubiKey {serial}" if serial else "YubiKey"
-    scr.text(scr.small, head, 6, 3, DIM)
+    scr.text(scr.small, name or "YubiKey", 6, 3, DIM)
     pos = f"{sel + 1}/{len(creds)}" if creds else "0"
     scr.text(scr.small, pos, W - 8 - scr.small.size(pos)[0], 3, DIM)
     frac = max(0.0, min(1.0, remaining / 30))
@@ -226,6 +301,25 @@ def draw_list(scr, creds, codes, sel, top, remaining, serial, banner=""):
     if banner:
         pygame.draw.rect(scr.s, (40, 30, 0), (20, 60, 280, 40))
         scr.text(scr.mid, banner, 40, 71, WARN)
+    scr.show()
+
+
+def draw_zoom(scr, creds, codes, sel, remaining):
+    c = creds[sel]
+    scr.s.fill(BG)
+    scr.text(scr.mid, (c.issuer or c.name)[:30], 8, 8, FG)
+    if c.issuer:
+        scr.text(scr.small, c.name[:42], 8, 30, DIM)
+    code = codes.get(c)
+    txt = code.value if code else "------"
+    if len(txt) == 6:
+        txt = txt[:3] + " " + txt[3:]
+    big = scr.huge.render(txt, True, ACC)
+    scr.s.blit(big, ((W - big.get_width()) // 2, 58))
+    frac = max(0.0, min(1.0, remaining / (c.period or 30)))
+    pygame.draw.rect(scr.s, WARN if remaining < 6 else ACC, (0, 122, int(W * frac), 4))
+    scr.text(scr.small, f"{int(remaining)}s", 8, 132, DIM)
+    scr.text(scr.small, "Esc/Enter: back to list", 8, 152, DIM)
     scr.show()
 
 
