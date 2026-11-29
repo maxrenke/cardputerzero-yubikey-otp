@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=YubiKey OTP
+Comment=Show the OATH codes stored on a YubiKey
+Exec=/usr/bin/python3 /usr/local/lib/yubiotp/yubiotp.py
+Icon=/usr/share/APPLaunch/share/images/yubiotp.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false
