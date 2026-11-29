@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    # pcscd starts on demand when the app opens and exits when idle.
+    systemctl enable --now pcscd.socket || true
+fi
