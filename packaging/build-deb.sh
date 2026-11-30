@@ -2,7 +2,7 @@
 # Builds dist/yubikey-otp_<version>_arm64.deb. Run on Debian with dpkg-deb.
 set -eu
 cd "$(dirname "$0")/.."
-VERSION=${VERSION:-0.1.3}
+VERSION=${VERSION:-0.1.4}
 PKG=yubikey-otp
 root=$(mktemp -d)
 chmod 0755 "$root"

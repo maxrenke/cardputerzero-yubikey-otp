@@ -109,7 +109,7 @@ def splash(scr, line, sub=""):
     scr.show()
 
 
-def make_usb_connection():
+def make_usb_connection(reset=False):
     """A SmartCardConnection over the key's CCID interface, using pyusb."""
     import usb.core
     import usb.util
@@ -124,20 +124,28 @@ def make_usb_connection():
             if dev.is_kernel_driver_active(self.num):
                 dev.detach_kernel_driver(self.num)
             usb.util.claim_interface(dev, self.num)
-
-            def bulk(direction):
-                return next(e for e in intf
-                            if usb.util.endpoint_direction(e.bEndpointAddress) == direction
-                            and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK)
-            self.out, self.inp = bulk(usb.util.ENDPOINT_OUT), bulk(usb.util.ENDPOINT_IN)
-            self.seq = 0
-            self._xfer(0x62, b"")  # PC_to_RDR_IccPowerOn
+            try:
+                def bulk(direction):
+                    return next(e for e in intf
+                                if usb.util.endpoint_direction(e.bEndpointAddress) == direction
+                                and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK)
+                self.out, self.inp = bulk(usb.util.ENDPOINT_OUT), bulk(usb.util.ENDPOINT_IN)
+                self.seq = 0
+                self._xfer(0x62, b"")  # PC_to_RDR_IccPowerOn
+            except Exception:
+                # Never keep the interface claimed after a failed open.
+                usb.util.release_interface(dev, self.num)
+                usb.util.dispose_resources(dev)
+                raise
 
         @property
         def transport(self):
             return TRANSPORT.USB
 
-        def _xfer(self, kind, data, timeout=30000):
+        def _xfer(self, kind, data, timeout=5000):
+            # 5 s per read: while the key waits for a touch it sends time
+            # extensions, so a touch can take as long as it needs; a key
+            # that stopped answering fails fast instead of freezing the app.
             self.out.write(struct.pack("<BIBB3x", kind, len(data), 0, self.seq) + data, timeout=5000)
             self.seq = (self.seq + 1) & 0xFF
             while True:
@@ -166,7 +174,18 @@ def make_usb_connection():
 
     dev = usb.core.find(idVendor=YUBICO)
     if dev is None:
+        if stuck_port():
+            raise KeyStuck()
         return None, None
+    if reset:
+        try:
+            dev.reset()  # a key that stopped answering: re-enumerate it
+            time.sleep(1.5)
+            dev = usb.core.find(idVendor=YUBICO)
+            if dev is None:
+                return None, None
+        except usb.core.USBError as e:
+            log(f"reset {e!r}")
     try:
         name = dev.product or "YubiKey"
     except Exception:
@@ -185,6 +204,24 @@ class KeyBusy(Exception):
     pass
 
 
+class KeyStuck(Exception):
+    pass
+
+
+def stuck_port():
+    """A device sits on a hub port but never finished enumerating (state
+    'default'): a key that wedged, or a bad contact. Only a replug helps."""
+    import glob
+    for p in glob.glob("/sys/bus/usb/devices/*/*-port*/state"):  # hub interface/port
+        try:
+            with open(p) as f:
+                if f.read().strip() == "default":
+                    return True
+        except OSError:
+            pass
+    return False
+
+
 def label(cred):
     return f"{cred.issuer}: {cred.name}" if cred.issuer else cred.name
 
@@ -198,19 +235,29 @@ def main():
     password = None
     sel = top = 0
     msg = ""
+    failures = 0      # consecutive errors talking to a present key
     while True:
+        title = "Insert YubiKey"
         try:
-            conn, name = make_usb_connection()
+            # After two failures in a row, reset the key once (re-enumerate).
+            conn, name = make_usb_connection(reset=failures == 2)
+            if conn is None:
+                failures = 0
         except KeyBusy:
             conn, name = None, None
             msg = "Key busy (pcscd); waiting for it to let go"
+        except KeyStuck:
+            conn, name = None, None
+            title, msg = "Replug the YubiKey", "It stopped answering on USB; unplug it and plug it back in"
         except Exception as e:
             log(f"open {e!r}")
             conn, name = None, None
-            msg = "Can't open the key; replug it"
+            failures += 1
+            msg = "Can't open the key; replug it" if failures > 3 else "Key not answering; retrying..."
         if conn is None:
-            splash(scr, "Insert YubiKey", msg or "USB switch to Host, key in the port under it")
-            if "esc" in keys.read(1.0):
+            splash(scr, title, msg or "USB switch to Host, key in the port under it")
+            # Back off while it keeps failing: hammering a confused key makes it worse.
+            if "esc" in keys.read(min(1.0 + failures, 6.0)):
                 return
             continue
         try:
@@ -228,6 +275,7 @@ def main():
                         continue
                 msg = ""
                 codes = dict(session.calculate_all())
+                failures = 0
                 creds = sorted(codes, key=lambda c: label(c).lower())
                 zoom = False
                 toast, toast_until = "", 0.0
@@ -272,7 +320,8 @@ def main():
                             zoom = not zoom
         except Exception as e:
             log(f"session {e!r}")
-            time.sleep(0.5)  # key pulled out or busy; rescan
+            failures += 1
+            time.sleep(min(0.5 * failures, 4))  # key pulled out or confused; rescan, slower each time
 
 
 def draw_list(scr, creds, codes, sel, top, remaining, name, OATH_TYPE, banner=""):
